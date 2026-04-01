@@ -1,15 +1,3 @@
-// =============================================================================
-// CARE COST PROJECTION TYPES
-// =============================================================================
-
-interface LTCPolicyMetrics {
-  totalOOP(careMonths: any): { worst: number; best: number };
-  readonly worstCaseLTCPool: number;
-  readonly bestCaseLTCPool: number;
-  readonly maximumMonthlyPayout: number;
-  readonly valueIfNeverUsed: number;
-}
-
 class Policy {
   name: any;
   tags: string[] = [];
@@ -24,10 +12,9 @@ class Policy {
    * Returns the amount this policy covers for the given care month.
    * Must be called in order (month 1, then 2, etc.) as internal state accumulates.
    *
-   * @param careMonth  1-indexed month within the care period
    * @param actualCost Inflation-adjusted care cost for that month
    */
-  getBenefitForMonth(careMonth, actualCost) {
+  getBenefitForMonth(actualCost) {
     throw new Error("Method 'getBenefitForMonth()' must be implemented.");
   }
 
@@ -42,13 +29,12 @@ class Policy {
   }
 }
 
-class ForeCarePolicy extends Policy implements LTCPolicyMetrics {
+class ForeCarePolicy extends Policy {
   readonly name;
   private readonly terms;
-  private readonly yearsUntilCareStart;
-  private readonly rateSchedule;
+  private readonly client;
 
-  // Computed at construction from the chosen rate schedule
+  // Computed at construction from guaranteed rate schedule
   readonly contractValueAtClaimStart;
   readonly monthlyBenefit;
   readonly totalRiderChargesPaidBeforeClaim;
@@ -56,63 +42,62 @@ class ForeCarePolicy extends Policy implements LTCPolicyMetrics {
   // Mutable claim state (reset by reset())
   private acceleratedMonthsRemaining;
   private extendedMonthsRemaining;
+  private remainingPool;
 
-  constructor(
-    name,
-    terms,
-    yearsUntilCareStart,
-    rateScheduleKey = "guaranteed",
-  ) {
+  constructor(name, terms, client) {
     super();
     this.name = name;
     this.terms = terms;
-    this.yearsUntilCareStart = yearsUntilCareStart;
-    this.rateSchedule =
-      rateScheduleKey === "guaranteed"
-        ? terms.guaranteedRates
-        : terms.nonGuaranteedRates;
+    this.client = client;
 
     const { cv, totalRiderCharges } = this.computeContractValueAtClaimStart();
     this.contractValueAtClaimStart = cv;
     this.totalRiderChargesPaidBeforeClaim = totalRiderCharges;
-    this.monthlyBenefit = cv / terms.acceleratedBenefitMonths;
+    const totalBenefitMonths =
+      terms.acceleratedBenefitMonths + terms.extendedBenefitMonths;
+    this.monthlyBenefit =
+      (cv * terms.ltcBenefitMultiplier) / totalBenefitMonths;
 
     if (cv <= 0) {
       console.warn(
-        `[ForeCare WARNING] Contract value reached zero before care start under ` +
-          `"${rateScheduleKey}" rates. LTC benefit will be $0.`,
+        `[ForeCare WARNING] Contract value reached zero before care start. LTC benefit will be $0.`,
       );
     }
 
     this.acceleratedMonthsRemaining = terms.acceleratedBenefitMonths;
     this.extendedMonthsRemaining = terms.extendedBenefitMonths;
+    this.remainingPool = cv * terms.ltcBenefitMultiplier;
   }
 
   /**
    * Runs month-by-month contract value growth from purchase through care start.
    * Each month: apply interest, then deduct rider charge.
    */
-  private computeCV(schedule) {
+  private computeContractValueAtClaimStart() {
     let cv = this.terms.singlePremium;
     let totalRiderCharges = 0;
-    const totalMonths = Math.round(this.yearsUntilCareStart * 12);
+    const totalMonths = Math.round(this.client.yearsUntilCareStart() * 12);
 
     for (let m = 1; m <= totalMonths; m++) {
       const policyYear = Math.ceil(m / 12);
-      const annualRate = this.getRateForYear(schedule, policyYear);
+      const annualRate = this.getRateForYear(
+        this.terms.guaranteedRates,
+        policyYear,
+      );
       const monthlyRate = Math.pow(1 + annualRate, 1 / 12) - 1;
 
-      cv = cv * (1 + monthlyRate); // interest accrues first
+      const cvPriorMonthEnd = cv;
+
+      // Step 1: apply interest
+      cv = cv * (1 + monthlyRate);
+
+      // Step 2: deduct rider charge (cannot reduce CV below prior month-end)
       const riderCharge = cv * this.terms.monthlyRiderChargePerDollar;
-      cv = Math.max(0, cv - riderCharge);
-      totalRiderCharges += riderCharge;
+      cv = Math.max(cvPriorMonthEnd, cv - riderCharge);
+      totalRiderCharges += cvPriorMonthEnd * (1 + monthlyRate) - cv;
     }
 
     return { cv, totalRiderCharges };
-  }
-
-  private computeContractValueAtClaimStart() {
-    return this.computeCV(this.rateSchedule);
   }
 
   private getRateForYear(schedule, policyYear) {
@@ -122,63 +107,8 @@ class ForeCarePolicy extends Policy implements LTCPolicyMetrics {
     return schedule[schedule.length - 1].annualRate;
   }
 
-  private computeOOPWithMonthlyBenefit(careMonths, monthlyBenefit) {
-    let accelRemaining = this.terms.acceleratedBenefitMonths;
-    let extRemaining = this.terms.extendedBenefitMonths;
-    let oop = 0;
-    for (const { actualCost } of careMonths) {
-      let benefit = 0;
-      if (accelRemaining > 0) {
-        accelRemaining--;
-        benefit = monthlyBenefit;
-      } else if (extRemaining > 0) {
-        extRemaining--;
-        benefit = monthlyBenefit;
-      }
-      oop += actualCost - Math.min(benefit, actualCost);
-    }
-    return oop;
-  }
-
-  totalOOP(careMonths) {
-    const worstCV = this.computeCV(this.terms.guaranteedRates).cv;
-    const bestCV = this.computeCV(this.terms.nonGuaranteedRates).cv;
-    return {
-      worst: this.computeOOPWithMonthlyBenefit(
-        careMonths,
-        worstCV / this.terms.acceleratedBenefitMonths,
-      ),
-      best: this.computeOOPWithMonthlyBenefit(
-        careMonths,
-        bestCV / this.terms.acceleratedBenefitMonths,
-      ),
-    };
-  }
-
-  get worstCaseLTCPool() {
-    return (
-      this.computeCV(this.terms.guaranteedRates).cv *
-      this.terms.ltcBenefitMultiplier
-    );
-  }
-
-  get bestCaseLTCPool() {
-    return (
-      this.computeCV(this.terms.nonGuaranteedRates).cv *
-      this.terms.ltcBenefitMultiplier
-    );
-  }
-
-  get maximumMonthlyPayout() {
-    return this.monthlyBenefit;
-  }
-
-  get valueIfNeverUsed() {
-    return this.contractValueAtClaimStart;
-  }
-
-  getBenefitForMonth(_careMonth, actualCost) {
-    if (this.contractValueAtClaimStart <= 0) return 0;
+  getBenefitForMonth(actualCost) {
+    if (this.remainingPool <= 0) return 0;
 
     let benefitAvailable = 0;
     if (this.acceleratedMonthsRemaining > 0) {
@@ -188,87 +118,64 @@ class ForeCarePolicy extends Policy implements LTCPolicyMetrics {
       this.extendedMonthsRemaining--;
       benefitAvailable = this.monthlyBenefit;
     }
-    // Policy covers up to monthly benefit, but never more than actual cost
-    return Math.min(benefitAvailable, actualCost);
-  }
 
-  get benefitMonthsUsed() {
-    return (
-      this.terms.acceleratedBenefitMonths -
-      this.acceleratedMonthsRemaining +
-      (this.terms.extendedBenefitMonths - this.extendedMonthsRemaining)
-    );
+    // Cap by remaining pool, monthly benefit, and actual cost
+    const benefit = Math.min(benefitAvailable, actualCost, this.remainingPool);
+    this.remainingPool -= benefit;
+    return benefit;
   }
 
   reset() {
     this.acceleratedMonthsRemaining = this.terms.acceleratedBenefitMonths;
     this.extendedMonthsRemaining = this.terms.extendedBenefitMonths;
+    this.remainingPool =
+      this.contractValueAtClaimStart * this.terms.ltcBenefitMultiplier;
   }
 
   isExhausted() {
     return (
-      this.acceleratedMonthsRemaining === 0 &&
-      this.extendedMonthsRemaining === 0
+      this.remainingPool <= 0 ||
+      (this.acceleratedMonthsRemaining === 0 &&
+        this.extendedMonthsRemaining === 0)
     );
   }
 
-  get singlePremium() {
-    return this.terms.singlePremium;
+  /** Returns the remaining benefit pool (call after totalOutOfPocket). */
+  getRemainingPool() {
+    return this.remainingPool;
   }
 
-  get totalBenefitMonths() {
-    return (
-      this.terms.acceleratedBenefitMonths + this.terms.extendedBenefitMonths
-    );
+  /** Simulate the full care trajectory and return total out-of-pocket cost. */
+  totalOutOfPocket() {
+    this.reset();
+    let oop = 0;
+    for (const { actualCost } of this.client.getCareMonths()) {
+      const benefit = this.getBenefitForMonth(actualCost);
+      oop += actualCost - benefit;
+    }
+    return oop;
   }
 }
 
-// =============================================================================
-// NYL POLICY
-// =============================================================================
-
-/**
- * NYL My Care Standalone LTC Insurance (traditional reimbursement policy).
- *
- * Mechanics:
- * - Ongoing monthly premium paid until claim (included in ROI, not in benefit calc).
- * - Dollar deductible: client pays the first $dollarDeductible of care costs
- *   before any policy benefit is paid. This is distinct from a time-based
- *   elimination period — the deductible accumulates from actual care incurred.
- * - Once deductible is met, policy pays coinsuranceRate (80%) of eligible costs,
- *   capped at maximumMonthlyBenefit ($5,000).
- * - Total policy payouts are capped at lifetimeMaximumBenefit ($175,000).
- *
- * Assumptions:
- * 1. Dollar deductible accumulates from actual care costs month by month.
- *    In a crossover month (deductible exhausted mid-month), the remaining
- *    eligible cost in that same month qualifies for coverage.
- * 2. Coinsurance (80%) is applied to eligible cost first; then the $5,000
- *    monthly cap is applied to that result.
- * 3. No inflation protection: $5,000 monthly max and $175,000 lifetime max
- *    are fixed nominal dollar amounts (CPI-U Purchase Options not exercised).
- * 4. Benefit covers actual care costs up to the monthly cap; unused capacity
- *    does not carry over.
- */
-class NYLPolicy extends Policy implements LTCPolicyMetrics {
+class NYLPolicy extends Policy {
   readonly name;
   private readonly terms;
-  private readonly yearsUntilCareStart;
+  private readonly client;
 
   // Mutable claim state
   private deductibleRemaining;
   private lifetimeBenefitRemaining;
 
-  constructor(name, terms, yearsUntilCareStart) {
+  constructor(name, terms, client) {
     super();
     this.name = name;
     this.terms = terms;
-    this.yearsUntilCareStart = yearsUntilCareStart;
+    this.client = client;
     this.deductibleRemaining = terms.dollarDeductible;
     this.lifetimeBenefitRemaining = terms.lifetimeMaximumBenefit;
   }
 
-  calculateMonth(actualCost) {
+  getBenefitForMonth(actualCost) {
     // Step 1: apply dollar deductible
     const deductApplied = Math.min(actualCost, this.deductibleRemaining);
     this.deductibleRemaining -= deductApplied;
@@ -289,10 +196,6 @@ class NYLPolicy extends Policy implements LTCPolicyMetrics {
     return benefit;
   }
 
-  getBenefitForMonth(_careMonth, actualCost) {
-    return this.calculateMonth(actualCost);
-  }
-
   reset() {
     this.deductibleRemaining = this.terms.dollarDeductible;
     this.lifetimeBenefitRemaining = this.terms.lifetimeMaximumBenefit;
@@ -302,86 +205,15 @@ class NYLPolicy extends Policy implements LTCPolicyMetrics {
     return this.lifetimeBenefitRemaining === 0;
   }
 
-  get monthlyPremium() {
-    return this.terms.monthlyPremium;
-  }
-
-  get lifetimeMaximumBenefit() {
-    return this.terms.lifetimeMaximumBenefit;
-  }
-
-  get remainingLifetimeBenefit() {
-    return this.lifetimeBenefitRemaining;
-  }
-
-  get maximumMonthlyBenefit() {
-    return this.terms.maximumMonthlyBenefit;
-  }
-
-  private computeOOP(
-    careMonths,
-    baseMonthlyCap,
-    lifetimeMax,
-    annualCapGrowth = 0,
-  ) {
-    let deductible = this.terms.dollarDeductible;
-    let lifetimeRemaining = lifetimeMax;
+  /** Simulate the full care trajectory and return total out-of-pocket cost. */
+  totalOutOfPocket() {
+    this.reset();
     let oop = 0;
-    for (let i = 0; i < careMonths.length; i++) {
-      const { actualCost } = careMonths[i];
-      const monthlyBenefitCap =
-        baseMonthlyCap * Math.pow(1 + annualCapGrowth, i / 12);
-      const deductApplied = Math.min(actualCost, deductible);
-      deductible -= deductApplied;
-      const eligibleCost = actualCost - deductApplied;
-      const rawBenefit = eligibleCost * this.terms.coinsuranceRate;
-      const capped = Math.min(rawBenefit, monthlyBenefitCap);
-      const benefit = Math.min(capped, lifetimeRemaining);
-      lifetimeRemaining -= benefit;
+    for (const { actualCost } of this.client.getCareMonths()) {
+      const benefit = this.getBenefitForMonth(actualCost);
       oop += actualCost - benefit;
     }
     return oop;
-  }
-
-  totalOOP(careMonths) {
-    const totalYears = this.terms.yearsElapsed + this.yearsUntilCareStart;
-    const inflationFactor = Math.pow(
-      1 + this.terms.inflationRiderRate,
-      totalYears,
-    );
-    return {
-      worst: this.computeOOP(
-        careMonths,
-        this.terms.maximumMonthlyBenefit,
-        this.terms.lifetimeMaximumBenefit,
-      ),
-      best: this.computeOOP(
-        careMonths,
-        this.terms.maximumMonthlyBenefit * inflationFactor,
-        this.terms.lifetimeMaximumBenefit * inflationFactor,
-        this.terms.inflationRiderRate,
-      ),
-    };
-  }
-
-  get worstCaseLTCPool() {
-    return this.terms.lifetimeMaximumBenefit;
-  }
-
-  get bestCaseLTCPool() {
-    const totalYears = this.terms.yearsElapsed + this.yearsUntilCareStart;
-    return (
-      this.terms.lifetimeMaximumBenefit *
-      Math.pow(1 + this.terms.inflationRiderRate, totalYears)
-    );
-  }
-
-  get maximumMonthlyPayout() {
-    return this.terms.maximumMonthlyBenefit;
-  }
-
-  get valueIfNeverUsed() {
-    return 0;
   }
 }
 
@@ -391,133 +223,57 @@ class NYLPolicy extends Policy implements LTCPolicyMetrics {
 
 class ClientProfile {
   private input;
+  private readonly careMonthData;
 
   constructor(input) {
     this.input = input;
+    this.careMonthData = this.buildCareMonths();
   }
 
-  private yearsUntilCareStart() {
+  yearsUntilCareStart() {
     return this.input.predictedCareStartAge - this.input.currentAge;
   }
 
-  private inflationMultiplier(extraMonths = 0) {
-    const years = this.yearsUntilCareStart() + extraMonths / 12;
-    return Math.pow(1 + this.input.annualHealthcareInflation, years);
-  }
+  /** Pre-compute inflation-adjusted cost for every month of the care trajectory. */
+  private buildCareMonths() {
+    const annualInflation = this.input.annualHealthcareInflation;
+    const monthlyInflation = Math.pow(1 + annualInflation, 1 / 12) - 1;
 
-  private inflatedMonthlyCost(baseCost, careMonth) {
-    return baseCost * this.inflationMultiplier(careMonth);
-  }
+    // Step 1: inflate each phase's base cost from today's dollars to care-start dollars
+    const careStartMultiplier = Math.pow(
+      1 + annualInflation,
+      this.yearsUntilCareStart(),
+    );
 
-  /** Returns the inflation-adjusted cost for every month of the care trajectory. */
-  getCareMonths() {
     const months = [];
     let monthIndex = 0;
     for (const phase of this.input.careTrajectory) {
+      const costAtCareStart = phase.monthlyBaseCost * careStartMultiplier;
+
       for (let m = 0; m < phase.durationMonths; m++) {
         monthIndex++;
+        // Step 2: each month during care, costs keep rising with monthly inflation
+        const actualCost =
+          costAtCareStart * Math.pow(1 + monthlyInflation, monthIndex);
         months.push({
           careMonth: monthIndex,
           phase: phase.name,
           careEnvironment: phase.careEnvironment,
-          actualCost: this.inflatedMonthlyCost(
-            phase.monthlyBaseCost,
-            monthIndex,
-          ),
+          actualCost,
         });
       }
     }
     return months;
   }
 
-  get yearsUntilCare() {
-    return this.yearsUntilCareStart();
+  /** Returns the pre-computed inflation-adjusted care months. */
+  getCareMonths() {
+    return this.careMonthData;
   }
 
-  get careStartAge() {
-    return this.input.predictedCareStartAge;
-  }
-
-  get currentAge() {
-    return this.input.currentAge;
-  }
-
-  private fmt(n) {
-    return `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-  }
-
-  printCareCostsOverTime(policies = []) {
-    const { currentAge, predictedCareStartAge, annualHealthcareInflation } =
-      this.input;
-    const years = this.yearsUntilCareStart();
-    const multiplier = this.inflationMultiplier();
-    const COL = 14;
-    const W = 72 + policies.length * (COL + 1);
-
-    console.log("=".repeat(W));
-    console.log("CLIENT CARE COST PROJECTION");
-    console.log("=".repeat(W));
-    console.log(`Current age:          ${currentAge}`);
-    console.log(
-      `Care start age:       ${predictedCareStartAge} (${years} years from now)`,
-    );
-    console.log(
-      `Healthcare inflation: ${(annualHealthcareInflation * 100).toFixed(1)}%/yr`,
-    );
-    console.log(
-      `Inflation multiplier: ${multiplier.toFixed(4)}x over ${years} years`,
-    );
-    console.log();
-
-    // Phase summaries
-    console.log("PHASE SUMMARY (costs in future dollars at care start)");
-    console.log("-".repeat(72));
-    console.log(
-      `${"Phase".padEnd(16)} ${"Environment".padEnd(18)} ${"Mo.Cost (today)".padStart(16)} ${"Mo.Cost (future)".padStart(17)}`,
-    );
-    console.log("-".repeat(72));
-
-    let phaseStartMonth = 0;
-    for (const phase of this.input.careTrajectory) {
-      const futureMonthly = this.inflatedMonthlyCost(
-        phase.monthlyBaseCost,
-        phaseStartMonth,
-      );
-      console.log(
-        `${phase.name.padEnd(16)} ${phase.careEnvironment.padEnd(18)} ${this.fmt(phase.monthlyBaseCost).padStart(16)} ${this.fmt(futureMonthly).padStart(17)}`,
-      );
-      phaseStartMonth += phase.durationMonths;
-    }
-    console.log();
-
-    // Reset policies before iterating
-    for (const policy of policies) policy.reset();
-
-    // Month-by-month table
-    console.log("MONTH-BY-MONTH BREAKDOWN");
-    console.log("-".repeat(W));
-    let header = `${"Month".padStart(5)}  ${"Age".padStart(5)}  ${"Phase".padEnd(16)} ${"Monthly Cost".padStart(14)} ${"Cumulative".padStart(14)}`;
-    for (const policy of policies) header += ` ${policy.name.padStart(COL)}`;
-    console.log(header);
-    console.log("-".repeat(W));
-
-    let cumulative = 0;
-    for (const { careMonth, phase, actualCost } of this.getCareMonths()) {
-      cumulative += actualCost;
-      const ageAtMonth = predictedCareStartAge + (careMonth - 1) / 12;
-      let row = `${String(careMonth).padStart(5)}  ${ageAtMonth.toFixed(1).padStart(5)}  ${phase.padEnd(16)} ${this.fmt(actualCost).padStart(14)} ${this.fmt(cumulative).padStart(14)}`;
-      for (const policy of policies) {
-        const benefit = policy.getBenefitForMonth(careMonth, actualCost);
-        row += ` ${this.fmt(benefit).padStart(COL)}`;
-      }
-      console.log(row);
-    }
-
-    console.log("-".repeat(W));
-    console.log(
-      `Total projected care cost: ${this.fmt(cumulative).padStart(14)}`,
-    );
-    console.log("=".repeat(W));
+  /** Total inflation-adjusted cost across the entire care trajectory. */
+  totalCareCost() {
+    return this.careMonthData.reduce((sum, m) => sum + m.actualCost, 0);
   }
 }
 
@@ -533,7 +289,7 @@ function runCoverageProjection(policy, careMonths) {
   let benefitExhaustedAtMonth = null;
 
   for (const { careMonth, phase, actualCost } of careMonths) {
-    const covered = policy.getBenefitForMonth(careMonth, actualCost);
+    const covered = policy.getBenefitForMonth(actualCost);
     const oop = actualCost - covered;
     cumulativeCovered += covered;
     cumulativeOOP += oop;
@@ -578,407 +334,51 @@ function pct(n) {
   return `${(n * 100).toFixed(1)}%`;
 }
 
-function printCoverageTable(result) {
-  const W = 88;
-  console.log("=".repeat(W));
-  console.log(`COVERAGE TABLE — ${result.policyName}`);
-  console.log("=".repeat(W));
-  console.log(
-    `${"Mo".padStart(3)}  ${"Phase".padEnd(14)} ${"Actual Cost".padStart(13)} ${"Covered".padStart(12)} ${"Client OOP".padStart(12)} ${"Cum. Covered".padStart(14)} ${"Cum. OOP".padStart(12)}`,
-  );
-  console.log("-".repeat(W));
-  for (const m of result.monthly) {
-    console.log(
-      `${String(m.careMonth).padStart(3)}  ${m.phase.padEnd(14)} ${fmt(m.actualCost).padStart(13)} ${fmt(m.covered).padStart(12)} ${fmt(m.oop).padStart(12)} ${fmt(m.cumulativeCovered).padStart(14)} ${fmt(m.cumulativeOOP).padStart(12)}`,
-    );
-  }
-  console.log("-".repeat(W));
-  console.log(
-    `${"TOTAL".padEnd(18)} ${fmt(result.totalCareCost).padStart(13)} ${fmt(result.totalCovered).padStart(12)} ${fmt(result.totalOOP).padStart(12)}  Coverage: ${pct(result.coveragePct)}`,
-  );
-  if (result.benefitExhaustedAtMonth !== null) {
-    console.log(
-      `⚠  Benefits ran short starting at care month ${result.benefitExhaustedAtMonth}`,
-    );
-  } else {
-    console.log(`✓  Policy benefits covered the full care period`);
-  }
-  console.log("=".repeat(W));
-  console.log();
-}
+function printDrawdown(client, ...policies) {
+  for (const policy of policies) policy.reset();
 
-function printForeCareContractGrowth(terms, yearsUntilCareStart) {
-  const W = 76;
+  const careMonths = client.getCareMonths();
+  const COL = 14;
+  const policyCols = policies.length * (COL + 1) * 2; // benefit + OOP per policy
+  const W = 5 + 2 + 16 + COL + policyCols + 4;
+
   console.log("=".repeat(W));
-  console.log("FORECARE CONTRACT VALUE GROWTH (purchase → care start)");
+  console.log("MONTH-BY-MONTH DRAWDOWN");
   console.log("=".repeat(W));
-  console.log(
-    `${"Year".padStart(4)}  ${"Guar. CV".padStart(14)} ${"Non-Guar. CV".padStart(14)} ${"Guar. Rider Chg".padStart(16)} ${"NonGuar. Rider".padStart(15)}`,
-  );
+
+  // Header
+  let header = `${"Mo".padStart(4)}  ${"Phase".padEnd(16)} ${"Care Cost".padStart(COL)}`;
+  for (const p of policies) header += `  ${(p.name + " Paid").padStart(COL)} ${"OOP".padStart(COL)}`;
+  console.log(header);
   console.log("-".repeat(W));
 
-  // Track both scenarios in lockstep
-  let cvG = terms.singlePremium;
-  let cvNG = terms.singlePremium;
-  let riderG = 0;
-  let riderNG = 0;
-
-  function getRate(schedule, year) {
-    for (const t of schedule) if (year <= t.throughYear) return t.annualRate;
-    return schedule[schedule.length - 1].annualRate;
-  }
-
-  for (let year = 1; year <= yearsUntilCareStart; year++) {
-    const rateG = getRate(terms.guaranteedRates, year);
-    const rateNG = getRate(terms.nonGuaranteedRates, year);
-    const mRateG = Math.pow(1 + rateG, 1 / 12) - 1;
-    const mRateNG = Math.pow(1 + rateNG, 1 / 12) - 1;
-
-    let annualRiderG = 0;
-    let annualRiderNG = 0;
-    for (let m = 0; m < 12; m++) {
-      cvG = cvG * (1 + mRateG);
-      const rcG = cvG * terms.monthlyRiderChargePerDollar;
-      cvG = Math.max(0, cvG - rcG);
-      annualRiderG += rcG;
-
-      cvNG = cvNG * (1 + mRateNG);
-      const rcNG = cvNG * terms.monthlyRiderChargePerDollar;
-      cvNG = Math.max(0, cvNG - rcNG);
-      annualRiderNG += rcNG;
-    }
-    riderG += annualRiderG;
-    riderNG += annualRiderNG;
-
-    if (year % 5 === 0 || year === 1 || year === yearsUntilCareStart) {
-      console.log(
-        `${String(year).padStart(4)}  ${fmt(cvG).padStart(14)} ${fmt(cvNG).padStart(14)} ${fmt(annualRiderG).padStart(16)} ${fmt(annualRiderNG).padStart(15)}`,
-      );
-    }
-  }
-  console.log("-".repeat(W));
-  const monthlyBenefitG = cvG / terms.acceleratedBenefitMonths;
-  const monthlyBenefitNG = cvNG / terms.acceleratedBenefitMonths;
-  console.log(
-    `Contract value at claim start:  Guaranteed ${fmt(cvG)}  /  Non-Guaranteed ${fmt(cvNG)}`,
-  );
-  console.log(
-    `Monthly LTC benefit (CV ÷ 24):  Guaranteed ${fmt(monthlyBenefitG)}  /  Non-Guaranteed ${fmt(monthlyBenefitNG)}`,
-  );
-  console.log(
-    `Total LTC pool (CV × 3):        Guaranteed ${fmt(cvG * 3)}  /  Non-Guaranteed ${fmt(cvNG * 3)}`,
-  );
-  console.log(
-    `Cum. rider charges paid:        Guaranteed ${fmt(riderG)}  /  Non-Guaranteed ${fmt(riderNG)}`,
-  );
-  console.log("=".repeat(W));
-  console.log();
-}
-
-function printNYLBenefitProgression(nyl, careMonths) {
-  nyl.reset();
-  const W = 76;
-  console.log("=".repeat(W));
-  console.log("NYL MY CARE — LIFETIME BENEFIT PROGRESSION");
-  console.log("=".repeat(W));
-  console.log(
-    `${"Month".padStart(5)}  ${"Phase".padEnd(16)} ${"Care Cost".padStart(13)} ${"Benefit Paid".padStart(13)} ${"Remaining Pool".padStart(15)} ${"Exhausted".padStart(10)}`,
-  );
-  console.log("-".repeat(W));
+  const cumOOP = policies.map(() => 0);
+  const cumCovered = policies.map(() => 0);
 
   for (const { careMonth, phase, actualCost } of careMonths) {
-    const before = nyl.remainingLifetimeBenefit;
-    nyl.calculateMonth(actualCost);
-    const after = nyl.remainingLifetimeBenefit;
-    const paid = before - after;
-    console.log(
-      `${String(careMonth).padStart(5)}  ${phase.padEnd(16)} ${fmt(actualCost).padStart(13)} ${fmt(paid).padStart(13)} ${fmt(after).padStart(15)} ${(nyl.isExhausted() ? "Yes" : "").padStart(10)}`,
-    );
-  }
-
-  console.log("=".repeat(W));
-  console.log();
-}
-
-// =============================================================================
-// ROI ANALYSIS
-// =============================================================================
-
-function printROISummary(
-  fc,
-  fcResult,
-  nyl,
-  nylResult,
-  yearsUntilCareStart,
-  carePeriodMonths,
-) {
-  const W = 72;
-  const nylPremiumsAtCareStart = nyl.monthlyPremium * yearsUntilCareStart * 12;
-  const nylPremiumsTotal =
-    nylPremiumsAtCareStart + nyl.monthlyPremium * carePeriodMonths;
-
-  // ForeCare net cost framing: what you "paid" for LTC protection
-  // = single premium + rider charges - contract value retained (if no LTC, you keep the annuity)
-  const fcNetLTCCost =
-    fc.singlePremium +
-    fc.totalRiderChargesPaidBeforeClaim -
-    fc.contractValueAtClaimStart;
-
-  console.log("=".repeat(W));
-  console.log("ROI ANALYSIS");
-  console.log("=".repeat(W));
-
-  console.log("\nFORECARE (Guaranteed Rates)");
-  console.log("-".repeat(W));
-  console.log(`  Single premium paid:            ${fmt(fc.singlePremium)}`);
-  console.log(
-    `  Contract value at claim start:  ${fmt(fc.contractValueAtClaimStart)}`,
-  );
-  console.log(
-    `  Cum. rider charges (pre-claim): ${fmt(fc.totalRiderChargesPaidBeforeClaim)}`,
-  );
-  console.log(
-    `  Net LTC cost*:                  ${fmt(Math.max(0, fcNetLTCCost))}`,
-  );
-  console.log(
-    `  Total LTC pool (CV × 3):        ${fmt(fc.contractValueAtClaimStart * 3)}`,
-  );
-  console.log(`  Monthly benefit:                ${fmt(fc.monthlyBenefit)}`);
-  console.log(
-    `  Total benefits received:        ${fmt(fcResult.totalCovered)}`,
-  );
-  console.log(
-    `  Benefit-to-premium ratio:       ${(fcResult.totalCovered / fc.singlePremium).toFixed(2)}×`,
-  );
-  console.log(
-    `  * Net LTC cost = premium + rider charges − annuity value retained`,
-  );
-
-  console.log("\nNYL MY CARE");
-  console.log("-".repeat(W));
-  console.log(`  Monthly premium:                ${fmt(nyl.monthlyPremium)}`);
-  console.log(
-    `  Premiums paid by care start:    ${fmt(nylPremiumsAtCareStart)}  (${yearsUntilCareStart} yrs × 12 × ${fmt(nyl.monthlyPremium)})`,
-  );
-  console.log(`  Premiums paid through care end: ${fmt(nylPremiumsTotal)}`);
-  console.log(
-    `  Total benefits received:        ${fmt(nylResult.totalCovered)}`,
-  );
-  console.log(
-    `  Benefit-to-premium ratio:       ${(nylResult.totalCovered / nylPremiumsTotal).toFixed(2)}×`,
-  );
-  console.log(
-    `  Lifetime max remaining:         ${fmt(nyl.lifetimeMaximumBenefit - nylResult.totalCovered)}`,
-  );
-
-  // Payback month: first month where cumulative benefits >= cumulative premiums
-  let paybackMonth = null;
-  let cumPremiums = nylPremiumsAtCareStart;
-  for (const m of nylResult.monthly) {
-    cumPremiums += nyl.monthlyPremium;
-    if (m.cumulativeCovered >= cumPremiums) {
-      paybackMonth = m.careMonth;
-      break;
+    let row = `${String(careMonth).padStart(4)}  ${phase.padEnd(16)} ${fmt(actualCost).padStart(COL)}`;
+    for (let i = 0; i < policies.length; i++) {
+      const benefit = policies[i].getBenefitForMonth(actualCost);
+      const oop = actualCost - benefit;
+      cumCovered[i] += benefit;
+      cumOOP[i] += oop;
+      row += `  ${fmt(benefit).padStart(COL)} ${fmt(oop).padStart(COL)}`;
     }
+    console.log(row);
   }
-  console.log(
-    `  Payback month (benefits ≥ all premiums paid): ${paybackMonth !== null ? `care month ${paybackMonth}` : "never in this care period"}`,
-  );
 
+  console.log("-".repeat(W));
+
+  // Totals
+  let totalsRow = `${"".padStart(4)}  ${"TOTAL".padEnd(16)} ${fmt(client.totalCareCost()).padStart(COL)}`;
+  for (let i = 0; i < policies.length; i++) {
+    totalsRow += `  ${fmt(cumCovered[i]).padStart(COL)} ${fmt(cumOOP[i]).padStart(COL)}`;
+  }
+  console.log(totalsRow);
   console.log("=".repeat(W));
   console.log();
 }
 
-// =============================================================================
-// POLICY COMPARISON
-// =============================================================================
-
-function printPolicyComparison(
-  fcResult,
-  nylResult,
-  fc,
-  nyl,
-  yearsUntilCareStart,
-  carePeriodMonths,
-) {
-  const W = 72;
-  const nylPremiumsTotal =
-    nyl.monthlyPremium * yearsUntilCareStart * 12 +
-    nyl.monthlyPremium * carePeriodMonths;
-
-  console.log("=".repeat(W));
-  console.log("POLICY COMPARISON — BASE CASE");
-  console.log("=".repeat(W));
-  console.log(
-    `${"Metric".padEnd(38)} ${"ForeCare".padStart(14)} ${"NYL My Care".padStart(14)}`,
-  );
-  console.log("-".repeat(W));
-
-  const rows = [
-    [
-      "Total care cost",
-      fmt(fcResult.totalCareCost),
-      fmt(nylResult.totalCareCost),
-    ],
-    ["Policy covers", fmt(fcResult.totalCovered), fmt(nylResult.totalCovered)],
-    [
-      "Client out-of-pocket (care costs)",
-      fmt(fcResult.totalOOP),
-      fmt(nylResult.totalOOP),
-    ],
-    ["Coverage %", pct(fcResult.coveragePct), pct(nylResult.coveragePct)],
-    [
-      "Total premiums / cost of policy",
-      fmt(fc.singlePremium),
-      fmt(nylPremiumsTotal),
-    ],
-    [
-      "Benefits exhausted?",
-      fcResult.benefitExhaustedAtMonth !== null
-        ? `Month ${fcResult.benefitExhaustedAtMonth}`
-        : "No",
-      nylResult.benefitExhaustedAtMonth !== null
-        ? `Month ${nylResult.benefitExhaustedAtMonth}`
-        : "No",
-    ],
-  ];
-
-  for (const [label, fc_, nyl_] of rows) {
-    console.log(`${label.padEnd(38)} ${fc_.padStart(14)} ${nyl_.padStart(14)}`);
-  }
-
-  console.log("=".repeat(W));
-  console.log();
-
-  // Advisor notes
-  console.log("ADVISOR NOTES");
-  console.log("-".repeat(W));
-
-  const fcWins = fcResult.totalOOP < nylResult.totalOOP;
-  const winner = fcWins ? "ForeCare" : "NYL My Care";
-  const loser = fcWins ? "NYL My Care" : "ForeCare";
-  console.log(
-    `For this client's projected care scenario, ${winner} results in lower`,
-  );
-  console.log(
-    `out-of-pocket care costs (${fmt(Math.min(fcResult.totalOOP, nylResult.totalOOP))} vs. ${fmt(Math.max(fcResult.totalOOP, nylResult.totalOOP))} for ${loser}).`,
-  );
-  console.log();
-
-  console.log("Key tradeoffs:");
-  console.log(
-    `  • ForeCare requires $${(fc.singlePremium / 1000).toFixed(0)}K upfront (single premium), but the annuity`,
-  );
-  console.log(
-    `    retains value (${fmt(fc.contractValueAtClaimStart)}) whether or not LTC is ever needed.`,
-  );
-  console.log(
-    `  • NYL My Care requires only ${fmt(nyl.monthlyPremium)}/mo ongoing — lower liquidity impact`,
-  );
-  console.log(
-    `    but premiums are a sunk cost (${fmt(nyl.monthlyPremium * yearsUntilCareStart * 12)} paid before care starts).`,
-  );
-  console.log(
-    `  • NYL's $5,000/month benefit cap becomes a binding constraint in moderate/full`,
-  );
-  console.log(
-    `    care phases where inflated costs significantly exceed $5,000/month.`,
-  );
-  console.log(
-    `    ForeCare's benefit of ${fmt(fc.monthlyBenefit)}/mo also caps — but may be closer`,
-  );
-  console.log(`    to Phase 1 costs.`);
-  console.log();
-
-  console.log("When NYL might be better:");
-  console.log(
-    `  • Care starts much earlier (less time for ForeCare CV to grow; NYL has paid`,
-  );
-  console.log(`    fewer premiums).`);
-  console.log(
-    `  • Care costs remain low (NYL's $5,000 cap is rarely hit; coinsurance advantage holds).`,
-  );
-  console.log(`  • Client cannot commit $100,000 in a single premium.`);
-  console.log();
-
-  console.log("When ForeCare might be better:");
-  console.log(
-    `  • Care is expensive and prolonged (monthly benefit scales with accumulated CV).`,
-  );
-  console.log(
-    `  • Client values the asset (annuity CV survives if LTC is never needed).`,
-  );
-  console.log(
-    `  • Under non-guaranteed rates, ForeCare's benefit grows substantially`,
-  );
-  console.log(`    (see contract growth table above).`);
-  console.log("-".repeat(W));
-  console.log();
-}
-
-// =============================================================================
-// SCENARIO ANALYSIS
-// =============================================================================
-
-function runScenarioAnalysis(baseInput, fcTerms, nylTerms, scenarios) {
-  const W = 90;
-  console.log("=".repeat(W));
-  console.log("SCENARIO ANALYSIS");
-  console.log("=".repeat(W));
-  console.log(
-    `${"Scenario".padEnd(28)} ${"FC OOP".padStart(12)} ${"NYL OOP".padStart(12)} ${"FC Cov%".padStart(8)} ${"NYL Cov%".padStart(8)} ${"Better".padStart(10)} ${"Diff (OOP)".padStart(12)}`,
-  );
-  console.log("-".repeat(W));
-
-  for (const s of scenarios) {
-    const modifiedInput = {
-      ...baseInput,
-      predictedCareStartAge: s.careStartAge,
-      annualHealthcareInflation: s.inflationRate,
-      careTrajectory: baseInput.careTrajectory.map((p) => ({
-        ...p,
-        durationMonths: Math.round(p.durationMonths * s.durationMultiplier),
-        monthlyBaseCost: p.monthlyBaseCost * s.costMultiplier,
-      })),
-    };
-
-    const years = s.careStartAge - baseInput.currentAge;
-    const fc = new ForeCarePolicy("ForeCare", fcTerms, years, "guaranteed");
-    const nyl = new NYLPolicy("NYL", nylTerms, years);
-    const client = new ClientProfile(modifiedInput);
-    const careMonths = client.getCareMonths();
-
-    const fcResult = runCoverageProjection(fc, careMonths);
-    const nylResult = runCoverageProjection(nyl, careMonths);
-
-    const better =
-      fcResult.totalOOP < nylResult.totalOOP
-        ? "ForeCare"
-        : nylResult.totalOOP < fcResult.totalOOP
-          ? "NYL"
-          : "Tie";
-    const diff = Math.abs(fcResult.totalOOP - nylResult.totalOOP);
-
-    console.log(
-      `${s.label.padEnd(28)} ${fmt(fcResult.totalOOP).padStart(12)} ${fmt(nylResult.totalOOP).padStart(12)} ${pct(fcResult.coveragePct).padStart(8)} ${pct(nylResult.coveragePct).padStart(8)} ${better.padStart(10)} ${fmt(diff).padStart(12)}`,
-    );
-  }
-  console.log("=".repeat(W));
-  console.log();
-}
-
-// =============================================================================
-// POLICY CALCULATOR
-// =============================================================================
-
-/**
- * Runs and compares one or more policies against a single client's care projection.
- *
- * Usage:
- *   const calc = new PolicyCalculator(client, foreCarePol, nylPol);
- *   calc.run();
- *   calc.printComparison();
- */
 class PolicyCalculator {
   private readonly policies;
   private readonly careMonths;
@@ -995,23 +395,6 @@ class PolicyCalculator {
     this.results = this.policies.map((p) =>
       runCoverageProjection(p, this.careMonths),
     );
-    return this;
-  }
-
-  /** Return the CoverageResult for a policy by name, or throw if not found. */
-  getResult(policyName) {
-    const r = this.results.find((x) => x.policyName === policyName);
-    if (!r)
-      throw new Error(
-        `No result for policy "${policyName}". Call run() first.`,
-      );
-    return r;
-  }
-
-  /** Print individual month-by-month coverage tables for every policy. */
-  printAllCoverageTables() {
-    this.assertRan();
-    for (const r of this.results) printCoverageTable(r);
     return this;
   }
 
@@ -1073,35 +456,6 @@ class PolicyCalculator {
 
     console.log("=".repeat(W));
     console.log();
-    return this;
-  }
-
-  printMetrics() {
-    const W = 52;
-    for (const policy of this.policies) {
-      const m = policy as unknown as LTCPolicyMetrics;
-      if (!("worstCaseLTCPool" in policy)) continue;
-      console.log("=".repeat(W));
-      console.log(`LTC METRICS — ${policy.name}`);
-      console.log("=".repeat(W));
-      const oop = m.totalOOP(this.careMonths);
-      console.log(`  Total OOP (worst case):           ${fmt(oop.worst)}`);
-      console.log(`  Total OOP (best case):            ${fmt(oop.best)}`);
-      console.log(
-        `  Worst case LTC pool:              ${fmt(m.worstCaseLTCPool)}`,
-      );
-      console.log(
-        `  Best case LTC pool:               ${fmt(m.bestCaseLTCPool)}`,
-      );
-      console.log(
-        `  Max monthly payout:               ${fmt(m.maximumMonthlyPayout)}`,
-      );
-      console.log(
-        `  Value if never used:              ${fmt(m.valueIfNeverUsed)}`,
-      );
-      console.log("=".repeat(W));
-      console.log();
-    }
     return this;
   }
 
@@ -1171,21 +525,18 @@ const clientInput = {
 };
 
 const client = new ClientProfile(clientInput);
-const careMonths = client.getCareMonths();
-const carePeriodMonths = careMonths.length;
-const yearsUntilCare = client.yearsUntilCare;
 
 // Instantiate policies
-const nyl = new NYLPolicy("NYL My Care", nylPolicyTerms, yearsUntilCare);
-nyl.tags = [
-  "Tax Benefits",
-  "Annual Discount",
-  "Dividends",
-  "Inflation Protection",
-];
+const foreCare = new ForeCarePolicy("ForeCare", foreCarePolicyTerms, client);
+const nyl = new NYLPolicy("NYL My Care", nylPolicyTerms, client);
 
-// Care cost projection with policy benefit columns
-// client.printCareCostsOverTime([nyl]);
+const calc = new PolicyCalculator(client, foreCare, nyl);
+console.log(`Total cost of medical services: ${fmt(client.totalCareCost())}\n`);
+// calc.run().printComparison();
 
-const calc = new PolicyCalculator(client, nyl);
-calc.run().printComparison().printMetrics();
+console.log(`ForeCare total out-of-pocket:    ${fmt(foreCare.totalOutOfPocket())}`);
+console.log(`ForeCare remaining annuity pool:  ${fmt(foreCare.getRemainingPool())}`);
+console.log(`NYL My Care total out-of-pocket: ${fmt(nyl.totalOutOfPocket())}`);
+console.log();
+
+printDrawdown(client, foreCare, nyl);
