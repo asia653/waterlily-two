@@ -1,0 +1,2 @@
+- Inflation % for deductible amount (NYL)
+-
